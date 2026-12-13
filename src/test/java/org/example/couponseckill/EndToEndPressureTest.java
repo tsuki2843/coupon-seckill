@@ -1,11 +1,14 @@
 package org.example.couponseckill;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.example.couponseckill.constant.MessageStatus;
 import org.example.couponseckill.constant.RedisKey;
+import org.example.couponseckill.entity.CouponBatch;
 import org.example.couponseckill.entity.LocalMessage;
 import org.example.couponseckill.entity.UserCoupon;
+import org.example.couponseckill.mapper.CouponBatchMapper;
 import org.example.couponseckill.mapper.LocalMessageMapper;
 import org.example.couponseckill.mapper.UserCouponMapper;
 import org.example.couponseckill.service.CouponRedisService;
@@ -21,6 +24,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -49,6 +53,7 @@ class EndToEndPressureTest {
     private CouponRedisService redisService;
     @Autowired private LocalMessageMapper localMessageMapper;
     @Autowired private UserCouponMapper userCouponMapper;
+    @Autowired private CouponBatchMapper batchMapper;
     @Autowired private StringRedisTemplate redis;
 
     private final ObjectMapper json = new ObjectMapper();
@@ -87,7 +92,7 @@ class EndToEndPressureTest {
                             .POST(HttpRequest.BodyPublishers.ofString(body))
                             .build();
                     long t0 = System.nanoTime();
-                    HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
+                    HttpResponse<String> resp = sendWithRetry(client, req);
                     latencies.add((System.nanoTime() - t0) / 1_000_000);
 
                     JsonNode node = json.readTree(resp.body());
@@ -158,14 +163,30 @@ class EndToEndPressureTest {
     }
     // 重置环境
     private void resetEnv() {
+        // 保证批次处于可领取时间窗，避免种子数据的 end_time 过期导致全量 4004
+        LocalDateTime now = LocalDateTime.now();
+        batchMapper.update(null, new LambdaUpdateWrapper<CouponBatch>()
+                .set(CouponBatch::getStartTime, now.minusHours(1))
+                .set(CouponBatch::getEndTime, now.plusHours(1))
+                .set(CouponBatch::getStatus, 1)
+                .eq(CouponBatch::getId, BATCH_ID));
         redis.delete(RedisKey.userSet(BATCH_ID));
         redis.opsForValue().set(RedisKey.stock(BATCH_ID), String.valueOf(STOCK));
         redis.opsForValue().set(RedisKey.status(BATCH_ID), "1");
         localMessageMapper.delete(new LambdaQueryWrapper<LocalMessage>().eq(LocalMessage::getBatchId, BATCH_ID));
         userCouponMapper.delete(new LambdaQueryWrapper<UserCoupon>().eq(UserCoupon::getBatchId, BATCH_ID));
     }
-    private void waitForConsume(long timeoutMs) throws InterruptedException {
-        long deadline = System.currentTimeMillis() + timeoutMs;
+    // 本机 200 并发可能撞到 Tomcat accept 队列或 Windows 端口回收，
+    // 只对“连接没建立起来”的 ConnectException 重试一次；超时不能重试，否则可能把同一笔请求发两次
+    private HttpResponse<String> sendWithRetry(HttpClient client, HttpRequest req) throws Exception {
+        try {
+            return client.send(req, HttpResponse.BodyHandlers.ofString());
+        } catch (java.net.ConnectException e) {
+            Thread.sleep(50);
+            return client.send(req, HttpResponse.BodyHandlers.ofString());
+        }
+    }
+    private void waitForConsume(long timeoutMs) throws InterruptedException {        long deadline = System.currentTimeMillis() + timeoutMs;
         while (System.currentTimeMillis() < deadline) {
             Long pending = localMessageMapper.selectCount(
                     new LambdaQueryWrapper<LocalMessage>()
