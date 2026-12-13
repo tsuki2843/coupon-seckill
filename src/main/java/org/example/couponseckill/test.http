@@ -1,0 +1,5 @@
+POST http://127.0.0.1:8080/coupon/claim
+X-User-Id: 30001
+Content-Type: application/json
+
+{"templateId":1001,"batchId":2001}
